@@ -57,12 +57,18 @@ jobs:
     - name: Apply Patches
       run: |
         cd openwrt
-        sed -i '343s/4mlzma/16mlzma/g' target/linux/ath79/image/tiny-tp-link.mk
+        # 16MB Flash 分区调整（原 4MB 布局扩展到 16MB）
+        sed -i '/define Device\/tplink_tl-wr802n-v1/,/endef/s/4mlzma/16mlzma/g' target/linux/ath79/image/tiny-tp-link.mk
         cat target/linux/ath79/image/tiny-tp-link.mk
-        
-        sed -i '70s/0x3d0000/0xfd0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        sed -i '76s/0x3f0000/0xff0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+
+        sed -i 's/0x3d0000/0xfd0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        sed -i 's/0x3f0000/0xff0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
         cat target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        
+        #  強制驗證是否替換成功（沒替換到就直接中斷報錯）
+        grep -A 10 "define Device/tplink_tl-wr802n-v1" target/linux/ath79/image/tiny-tp-link.mk | grep -q "16mlzma"
+        grep -q "0xfd0000" target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        grep -q "0xff0000" target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
         
         
         # 更新并应用补丁
