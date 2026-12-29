@@ -46,7 +46,14 @@ jobs:
       env:
         OPENWRT_TAG: ${{ steps.openwrt-release.outputs.tag }}
       run: |
-        git clone --depth 1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git
+        rm -rf openwrt-src
+        git clone --depth 1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt-src
+        if [ -d openwrt ]; then
+          [ -d openwrt/dl ] && mv openwrt/dl openwrt-src/dl
+          [ -d openwrt/build_dir ] && mv openwrt/build_dir openwrt-src/build_dir
+          rm -rf openwrt
+        fi
+        mv openwrt-src openwrt
 
     - name: Install Build Dependencies
       run: |
