@@ -26,12 +26,11 @@ jobs:
         echo "Using OpenWrt stable release: $tag"
 
     - name: Cache OpenWrt
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       id: openwrt-cache
       with:
         path: |
           openwrt/dl
-          openwrt/build_dir
           ~/.ccache
         key: ${{ runner.os }}-openwrt-${{ steps.openwrt-release.outputs.tag }}
 
@@ -43,7 +42,6 @@ jobs:
         git clone --depth 1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt-src
         if [ -d openwrt ]; then
           [ -d openwrt/dl ] && mv openwrt/dl openwrt-src/dl
-          [ -d openwrt/build_dir ] && mv openwrt/build_dir openwrt-src/build_dir
           rm -rf openwrt
         fi
         mv openwrt-src openwrt

@@ -33,12 +33,11 @@ jobs:
         echo "Using OpenWrt stable release: $tag"
 
     - name: Cache OpenWrt
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       id: openwrt-cache
       with:
         path: |
           openwrt/dl
-          openwrt/build_dir
           ~/.ccache
         key: ${{ runner.os }}-openwrt-${{ steps.openwrt-release.outputs.tag }}
 
@@ -50,7 +49,6 @@ jobs:
         git clone --depth 1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt-src
         if [ -d openwrt ]; then
           [ -d openwrt/dl ] && mv openwrt/dl openwrt-src/dl
-          [ -d openwrt/build_dir ] && mv openwrt/build_dir openwrt-src/build_dir
           rm -rf openwrt
         fi
         mv openwrt-src openwrt
@@ -170,12 +168,6 @@ jobs:
         set -euxo pipefail
         cd openwrt
         source ~/venv/bin/activate
-
-        # 修复缓存导致的 GCC_VERSION=unknown（libgcc1 打包失败）
-        rm -rf build_dir/toolchain-*/.prepared_* build_dir/toolchain-*/stamp 2>/dev/null || true
-        for f in staging_dir/toolchain-*/info.mk; do
-          [ -f "$f" ] && sed -i 's/^GCC_VERSION=.*/GCC_VERSION=14.3.0/' "$f"
-        done
 
         make defconfig
         sed -i 's/CONFIG_INITRAMFS_COMPRESSION_LZ4=y/# CONFIG_INITRAMFS_COMPRESSION_LZ4 is not set/' .config
