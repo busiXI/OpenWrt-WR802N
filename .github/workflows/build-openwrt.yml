@@ -1,11 +1,16 @@
 name: WR802N-v1 Build
 
-on:
+"on":
   push:
-    branches: [ main ]
+    branches:
+      - main
   pull_request:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -13,117 +18,125 @@ jobs:
     timeout-minutes: 360
 
     steps:
-    - name: Checkout repo
-      uses: actions/checkout@v4
-      with:
-        path: config-repo
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          path: config-repo
 
-    - name: Resolve latest stable OpenWrt release
-      id: openwrt-release
-      run: |
-        tag="$(curl -fsSL https://api.github.com/repos/openwrt/openwrt/releases/latest | jq -er '.tag_name | select(type == "string" and length > 0)')"
-        echo "tag=$tag" >> "$GITHUB_OUTPUT"
-        echo "Using OpenWrt stable release: $tag"
+      - name: Resolve latest stable OpenWrt release
+        id: openwrt-release
+        run: |
+          tag="$(curl -fsSL https://api.github.com/repos/openwrt/openwrt/releases/latest | jq -er '.tag_name | select(type == "string" and length > 0)')"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Using OpenWrt stable release: $tag"
 
-    - name: Cache OpenWrt
-      uses: actions/cache@v3
-      id: openwrt-cache
-      with:
-        path: |
-          openwrt/dl
-          openwrt/build_dir
-          ~/.ccache
-        key: ${{ runner.os }}-openwrt-${{ steps.openwrt-release.outputs.tag }}
+      - name: Cache OpenWrt
+        uses: actions/cache@v4
+        id: openwrt-cache
+        with:
+          path: |
+            openwrt/dl
+            openwrt/build_dir
+            ~/.ccache
+          key: ${{ runner.os }}-openwrt-${{ steps.openwrt-release.outputs.tag }}
 
-    - name: Clone OpenWrt
-      env:
-        OPENWRT_TAG: ${{ steps.openwrt-release.outputs.tag }}
-      run: |
-        git clone --depth 1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git
+      - name: Clone OpenWrt
+        env:
+          OPENWRT_TAG: ${{ steps.openwrt-release.outputs.tag }}
+        run: |
+          git clone --depth 1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git
 
-    - name: Install Build Dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
-          gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget \
-          python3 python3-venv
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget \
+            python3 python3-venv
 
-    - name: Setup Python
-      run: |
-        python3 -m venv ~/venv
-        source ~/venv/bin/activate
+      - name: Setup Python
+        run: |
+          python3 -m venv ~/venv
 
-    - name: Apply Patches
-      run: |
-        cd openwrt
-        sed -i '343s/4mlzma/16mlzma/g' target/linux/ath79/image/tiny-tp-link.mk
-        cat target/linux/ath79/image/tiny-tp-link.mk
-        
-        sed -i '70s/0x3d0000/0xfd0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        sed -i '76s/0x3f0000/0xff0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        cat target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        
-        
-        # 更新并应用补丁
-        ./scripts/feeds update -a
-        ./scripts/feeds install -a
-        
-        # 复制配置文件
-        cp -r ../config-repo/files files
-        find files/etc/config -type d -exec chmod 0755 {} \;
-        find files/etc/config -type f -exec chmod 0644 {} \;
-        cp ../config-repo/.config .
+      - name: Apply Patches
+        run: |
+          cd openwrt
+          sed -i '343s/4mlzma/16mlzma/g' target/linux/ath79/image/tiny-tp-link.mk
+          cat target/linux/ath79/image/tiny-tp-link.mk
 
-    - name: Build Firmware
-      run: |
-        set -euxo pipefail
-        cd openwrt
-        source ~/venv/bin/activate
-        
-        make defconfig
-        sed -i 's/CONFIG_INITRAMFS_COMPRESSION_LZ4=y/# CONFIG_INITRAMFS_COMPRESSION_LZ4 is not set/' .config
-        sed -i 's/CONFIG_RD_LZ4=y/# CONFIG_RD_LZ4 is not set/' .config
-        sed -i 's/CONFIG_INITRAMFS_COMPRESSION_ZSTD=y/# CONFIG_INITRAMFS_COMPRESSION_ZSTD is not set/' .config
-        sed -i 's/CONFIG_RD_ZSTD=y/# CONFIG_RD_ZSTD is not set/' .config
-        
-        make V=s -j1
+          sed -i '70s/0x3d0000/0xfd0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+          sed -i '76s/0x3f0000/0xff0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+          cat target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
 
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: openwrt-firmware
-        path: openwrt/bin/targets/ath79/tiny/openwrt-ath79-*.bin
+          # 更新并应用补丁
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
 
-    - name: Get release metadata
-      id: metadata
-      run: |
-        echo "DATE=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
-        echo "TIME=$(date +'%H%M')" >> $GITHUB_OUTPUT
-        echo "SHA_SHORT=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-        
-        # 获取提交信息（仅push事件）
-        if [ "${{ github.event_name }}" = "push" ]; then
-          echo "COMMITS=$(git log --pretty=format:'- %s (%%h)' ${{ github.event.before }}..${{ github.sha }} | sed 's/%/%%/g')" >> $GITHUB_OUTPUT
-        else
-          echo "COMMITS=Manual workflow dispatch" >> $GITHUB_OUTPUT
-        fi
+          # 复制配置文件
+          cp -r ../config-repo/files files
+          find files/etc/config -type d -exec chmod 0755 {} \;
+          find files/etc/config -type f -exec chmod 0644 {} \;
+          cp ../config-repo/.config .
 
-    # 新增步骤：发布到GitHub Release
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@v1
-      if: github.ref == 'refs/heads/main' && success()
-      with:
-        tag_name: release-${{ steps.metadata.outputs.DATE }}-${{ steps.metadata.outputs.TIME }}
-        name: WR802N-v1 (${{ steps.metadata.outputs.DATE }})
-        body: | 
-          ### 构建信息
-          - 提交哈希: [${{ steps.metadata.outputs.SHA_SHORT }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
-          - 构建时间: ${{ steps.metadata.outputs.DATE }} ${{ steps.metadata.outputs.TIME }}
+      - name: Build Firmware
+        run: |
+          set -euxo pipefail
+          cd openwrt
+          source ~/venv/bin/activate
 
-          ### 更新内容
-          ${{ steps.metadata.outputs.COMMITS }}
-        files: |
-          openwrt/bin/targets/ath79/tiny/openwrt-ath79-*.bin
-        draft: false
-        prerelease: false
+          make defconfig
+          sed -i 's/CONFIG_INITRAMFS_COMPRESSION_LZ4=y/# CONFIG_INITRAMFS_COMPRESSION_LZ4 is not set/' .config
+          sed -i 's/CONFIG_RD_LZ4=y/# CONFIG_RD_LZ4 is not set/' .config
+          sed -i 's/CONFIG_INITRAMFS_COMPRESSION_ZSTD=y/# CONFIG_INITRAMFS_COMPRESSION_ZSTD is not set/' .config
+          sed -i 's/CONFIG_RD_ZSTD=y/# CONFIG_RD_ZSTD is not set/' .config
+
+          make V=s -j1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-firmware
+          path: openwrt/bin/targets/ath79/tiny/openwrt-ath79-*.bin
+
+      - name: Get release metadata
+        id: metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          echo "DATE=$(date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
+          echo "TIME=$(date +'%H%M')" >> "$GITHUB_OUTPUT"
+          echo "SHA_SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+          # 获取提交信息（仅 push 事件）
+          if [ "$EVENT_NAME" = "push" ]; then
+            commits="$(git log --pretty=format:'- %s (%%h)' "$BEFORE_SHA".."$HEAD_SHA" | sed 's/%/%%/g')"
+          else
+            commits="Manual workflow dispatch"
+          fi
+
+          delimiter="COMMITS_$(date +%s%N)"
+          {
+            echo "COMMITS<<$delimiter"
+            echo "$commits"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main' && success()
+        with:
+          tag_name: release-${{ steps.metadata.outputs.DATE }}-${{ steps.metadata.outputs.TIME }}
+          name: WR802N-v1 (${{ steps.metadata.outputs.DATE }})
+          body: |
+            ### 构建信息
+            - 提交哈希: [${{ steps.metadata.outputs.SHA_SHORT }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
+            - 构建时间: ${{ steps.metadata.outputs.DATE }} ${{ steps.metadata.outputs.TIME }}
+
+            ### 更新内容
+            ${{ steps.metadata.outputs.COMMITS }}
+          files: |
+            openwrt/bin/targets/ath79/tiny/openwrt-ath79-*.bin
+          draft: false
+          prerelease: false
