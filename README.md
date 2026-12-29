@@ -1,4 +1,4 @@
-# WR802N v1-OpenWrt v24.10.0
+# WR802N v1-OpenWrt main分支
 
 ## 思路
 
