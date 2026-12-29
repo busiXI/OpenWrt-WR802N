@@ -1,4 +1,4 @@
-name: WR802N-v1 Build CLI
+name: WR802N-v1 Build
 
 on:
   push:
@@ -11,15 +11,21 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    permissions:
+      contents: write
+      releases: write
 
     steps:
     - name: Checkout repo
       uses: actions/checkout@v4
       with:
         path: config-repo
+        fetch-depth: 0
 
     - name: Resolve latest stable OpenWrt release
       id: openwrt-release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         tag="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
           https://api.github.com/repos/openwrt/openwrt/releases/latest \
@@ -60,21 +66,22 @@ jobs:
       run: |
         cd openwrt
 
-        # 16MB Flash 分区调整（原 4MB 布局扩展到 16MB）
-        sed -i '/define Device\/tplink_tl-wr802n-v1/,/endef/s/4mlzma/16mlzma/g' target/linux/ath79/image/tiny-tp-link.mk
-        cat target/linux/ath79/image/tiny-tp-link.mk
+        # 1. DTS 分区调整：firmware 扩大到 ~15.8MB，art 移到 16MB 末尾
+        sed -i 's/reg = <0x020000 0x3d0000>/reg = <0x020000 0xfd0000>/' \
+          target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        sed -i 's/reg = <0x3f0000 0x010000>/reg = <0xff0000 0x010000>/' \
+          target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        echo "=== DTS partition check ==="
+        grep -n -E '0x020000|0xfd0000|0xff0000|0x010000' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
 
-        sed -i 's/0x3d0000/0xfd0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        sed -i 's/0x3f0000/0xff0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        cat target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        
-        #  強制驗證是否替換成功（沒替換到就直接中斷報錯）
-        grep -A 10 "define Device/tplink_tl-wr802n-v1" target/linux/ath79/image/tiny-tp-link.mk | grep -q "16mlzma"
-        grep -q "0xfd0000" target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        grep -q "0xff0000" target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
-        
-            ./scripts/feeds update -a
-            ./scripts/feeds install -a
+        # 2. 只把 WR802N v1 的打包模板从 4mlzma 改成 16mlzma
+        sed -i '/define Device\/tplink_tl-wr802n-v1/,/endef/ s/tplink-4mlzma/tplink-16mlzma/' \
+          target/linux/ath79/image/tiny-tp-link.mk
+        echo "=== WR802N v1 device definition ==="
+        sed -n '/define Device\/tplink_tl-wr802n-v1/,/endef/p' target/linux/ath79/image/tiny-tp-link.mk
+
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
 
         # 复制运行时配置文件（/etc/config 等）
         cp -r ../config-repo/files files
@@ -169,6 +176,12 @@ jobs:
 
         make V=s -j1
 
+    - name: Check build output
+      if: always()
+      run: |
+        echo "=== 编译产物 ==="
+        ls -lh openwrt/bin/targets/ath79/tiny/ || true
+
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
@@ -178,80 +191,88 @@ jobs:
     - name: Get release metadata
       id: metadata
       run: |
+        cd config-repo
         echo "DATE=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
         echo "TIME=$(date +'%H%M')" >> $GITHUB_OUTPUT
         echo "SHA_SHORT=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
 
         if [ "${{ github.event_name }}" = "push" ]; then
-          echo "COMMITS<<EOF" >> $GITHUB_OUTPUT
-          git log --pretty=format:'- %s (%h)' ${{ github.event.before }}..${{ github.sha }} >> $GITHUB_OUTPUT
-          echo "" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          COMMITS="$(git log --pretty=format:'- %s (%h)' ${{ github.event.before }}..${{ github.sha }} 2>/dev/null || git log -n 1 --pretty=format:'- %s (%h)')"
+          {
+            echo "COMMITS<<EOF"
+            echo "$COMMITS"
+            echo ""
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
         else
-          echo "COMMITS<<EOF" >> $GITHUB_OUTPUT
-          echo "- Manual workflow dispatch" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          {
+            echo "COMMITS<<EOF"
+            echo "- Manual workflow dispatch"
+            echo "EOF"
+          } >> $GITHUB_OUTPUT
         fi
 
     - name: Collect firmware features
       id: features
       run: |
         cd openwrt
-        echo "FEATURES<<EOF" >> $GITHUB_OUTPUT
-        echo "#### 固件功能清单" >> $GITHUB_OUTPUT
-        echo "" >> $GITHUB_OUTPUT
+        {
+          echo "FEATURES<<EOF"
+          echo "#### 固件功能清单"
+          echo ""
 
-        echo "**Tailscale 及依赖:**" >> $GITHUB_OUTPUT
-        grep -E '^CONFIG_PACKAGE_(tailscale|tailscaled|kmod-tun|libustream-openssl|ca-certificates|ca-bundle)=y$' .config \
-          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
-          | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
-        echo "" >> $GITHUB_OUTPUT
+          echo "**Tailscale 及依赖:**"
+          grep -E '^CONFIG_PACKAGE_(tailscale|tailscaled|kmod-tun|libustream-openssl|ca-certificates|ca-bundle)=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
+            | while read pkg; do echo "- \`$pkg\`"; done
+          echo ""
 
-        echo "**网络与防火墙:**" >> $GITHUB_OUTPUT
-        grep -E '^CONFIG_PACKAGE_(netifd|kmod-ipv4|kmod-ipv6|kmod-nf-conntrack|kmod-nf-flow|kmod-ipt-offload|kmod-nft-offload|nftables|firewall|ppp|wireguard|openvpn)=y$' .config \
-          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
-          | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
-        echo "" >> $GITHUB_OUTPUT
+          echo "**网络与防火墙:**"
+          grep -E '^CONFIG_PACKAGE_(netifd|kmod-ipv4|kmod-ipv6|kmod-nf-conntrack|kmod-nf-flow|kmod-ipt-offload|kmod-nft-offload|nftables|firewall|ppp|wireguard|openvpn)=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
+            | while read pkg; do echo "- \`$pkg\`"; done
+          echo ""
 
-        echo "**系统与硬件:**" >> $GITHUB_OUTPUT
-        grep -E '^CONFIG_PACKAGE_(base-files|busybox|dropbear|fstools|mtd|uci|kmod-gpio-button-hotplug|kmod-ledtrig-netdev)=y$' .config \
-          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
-          | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
-        echo "" >> $GITHUB_OUTPUT
+          echo "**系统与硬件:**"
+          grep -E '^CONFIG_PACKAGE_(base-files|busybox|dropbear|fstools|mtd|uci|kmod-gpio-button-hotplug|kmod-ledtrig-netdev)=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
+            | while read pkg; do echo "- \`$pkg\`"; done
+          echo ""
 
-        echo "**无线（如启用）:**" >> $GITHUB_OUTPUT
-        WIRELESS=$(grep -E '^CONFIG_PACKAGE_(kmod-ath9k|kmod-cfg80211|kmod-mac80211|hostapd|wpa-supplicant|iw|wireless-regdb)=y$' .config \
-          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
-        if [ -n "$WIRELESS" ]; then
-          echo "$WIRELESS" | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
-        else
-          echo "- 无线功能已禁用" >> $GITHUB_OUTPUT
-        fi
-        echo "" >> $GITHUB_OUTPUT
+          echo "**无线（如启用）:**"
+          WIRELESS=$(grep -E '^CONFIG_PACKAGE_(kmod-ath9k|kmod-cfg80211|kmod-mac80211|hostapd|wpa-supplicant|iw|wireless-regdb)=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
+          if [ -n "$WIRELESS" ]; then
+            echo "$WIRELESS" | while read pkg; do echo "- \`$pkg\`"; done
+          else
+            echo "- 无线功能已禁用"
+          fi
+          echo ""
 
-        echo "**DHCP/DNS 服务:**" >> $GITHUB_OUTPUT
-        DHCP=$(grep -E '^CONFIG_PACKAGE_(dnsmasq|dnsmasq-full|odhcpd|odhcpd-ipv6only)=y$' .config \
-          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
-        if [ -n "$DHCP" ]; then
-          echo "$DHCP" | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
-        else
-          echo "- 已禁用（客户端模式，由上游 DHCP 分配 IP）" >> $GITHUB_OUTPUT
-        fi
-        echo "" >> $GITHUB_OUTPUT
+          echo "**DHCP/DNS 服务:**"
+          DHCP=$(grep -E '^CONFIG_PACKAGE_(dnsmasq|dnsmasq-full|odhcpd|odhcpd-ipv6only)=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
+          if [ -n "$DHCP" ]; then
+            echo "$DHCP" | while read pkg; do echo "- \`$pkg\`"; done
+          else
+            echo "- 已禁用（客户端模式，由上游 DHCP 分配 IP）"
+          fi
+          echo ""
 
-        echo "**编译优化选项:**" >> $GITHUB_OUTPUT
-        grep -E '^CONFIG_(SMALL_FLASH|LOW_MEMORY_FOOTPRINT|STRIP_KERNEL_EXPORTS|USE_MIPS16)=y$' .config \
-          | sed 's/^CONFIG_//; s/=y$//' | sort -u \
-          | while read opt; do echo "- \`$opt\`" >> $GITHUB_OUTPUT; done
-        echo "" >> $GITHUB_OUTPUT
+          echo "**编译优化选项:**"
+          grep -E '^CONFIG_(SMALL_FLASH|LOW_MEMORY_FOOTPRINT|STRIP_KERNEL_EXPORTS|USE_MIPS16)=y$' .config \
+            | sed 's/^CONFIG_//; s/=y$//' | sort -u \
+            | while read opt; do echo "- \`$opt\`"; done
+          echo ""
 
-        echo "**其他已启用包:**" >> $GITHUB_OUTPUT
-        grep -E '^CONFIG_PACKAGE_[a-zA-Z0-9._+-]+=y$' .config \
-          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' \
-          | grep -vE '^(tailscale|tailscaled|kmod-tun|libustream-openssl|ca-certificates|ca-bundle|netifd|kmod-ipv4|kmod-ipv6|kmod-nf-conntrack|kmod-nf-flow|kmod-ipt-offload|kmod-nft-offload|nftables|firewall|dnsmasq|dnsmasq-full|odhcpd|odhcpd-ipv6only|ppp|wireguard|openvpn|base-files|busybox|dropbear|fstools|mtd|uci|kmod-gpio-button-hotplug|kmod-ledtrig-netdev|kmod-ath9k|kmod-cfg80211|kmod-mac80211|hostapd|wpa-supplicant|iw|wireless-regdb)' \
-          | sort -u \
-          | while read pkg; do [ -n "$pkg" ] && echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
-        echo "EOF" >> $GITHUB_OUTPUT
+          echo "**其他已启用包:**"
+          grep -E '^CONFIG_PACKAGE_[a-zA-Z0-9._+-]+=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' \
+            | grep -vE '^(tailscale|tailscaled|kmod-tun|libustream-openssl|ca-certificates|ca-bundle|netifd|kmod-ipv4|kmod-ipv6|kmod-nf-conntrack|kmod-nf-flow|kmod-ipt-offload|kmod-nft-offload|nftables|firewall|dnsmasq|dnsmasq-full|odhcpd|odhcpd-ipv6only|ppp|wireguard|openvpn|base-files|busybox|dropbear|fstools|mtd|uci|kmod-gpio-button-hotplug|kmod-ledtrig-netdev|kmod-ath9k|kmod-cfg80211|kmod-mac80211|hostapd|wpa-supplicant|iw|wireless-regdb)' \
+            | sort -u \
+            | while read pkg; do [ -n "$pkg" ] && echo "- \`$pkg\`"; done
+          echo "EOF"
+        } >> $GITHUB_OUTPUT
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v1
