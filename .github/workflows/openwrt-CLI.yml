@@ -1,0 +1,287 @@
+name: WR802N-v1 Build CLI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v4
+      with:
+        path: config-repo
+
+    - name: Resolve latest stable OpenWrt release
+      id: openwrt-release
+      run: |
+        tag="$(curl -fsSL https://api.github.com/repos/openwrt/openwrt/releases/latest | jq -er '.tag_name | select(type == "string" and length > 0)')"
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "Using OpenWrt stable release: $tag"
+
+    - name: Cache OpenWrt
+      uses: actions/cache@v3
+      id: openwrt-cache
+      with:
+        path: |
+          openwrt/dl
+          openwrt/build_dir
+          ~/.ccache
+        key: ${{ runner.os }}-openwrt-${{ steps.openwrt-release.outputs.tag }}
+
+    - name: Clone OpenWrt
+      env:
+        OPENWRT_TAG: ${{ steps.openwrt-release.outputs.tag }}
+      run: |
+        git clone --depth 1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git
+
+    - name: Install Build Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+          gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget \
+          python3 python3-venv
+
+    - name: Setup Python
+      run: |
+        python3 -m venv ~/venv
+        source ~/venv/bin/activate
+
+    - name: Apply Patches
+      run: |
+        cd openwrt
+
+        # 16MB Flash 分区调整（原 4MB 布局扩展到 16MB）
+        sed -i '/define Device\/tplink_tl-wr802n-v1/,/endef/s/4mlzma/16mlzma/g' target/linux/ath79/image/tiny-tp-link.mk
+        cat target/linux/ath79/image/tiny-tp-link.mk
+
+        sed -i 's/0x3d0000/0xfd0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        sed -i 's/0x3f0000/0xff0000/g' target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        cat target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        
+        #  強制驗證是否替換成功（沒替換到就直接中斷報錯）
+        grep -A 10 "define Device/tplink_tl-wr802n-v1" target/linux/ath79/image/tiny-tp-link.mk | grep -q "16mlzma"
+        grep -q "0xfd0000" target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        grep -q "0xff0000" target/linux/ath79/dts/qca9533_tplink_tl-wr802n.dtsi
+        
+            ./scripts/feeds update -a
+            ./scripts/feeds install -a
+
+        # 复制运行时配置文件（/etc/config 等）
+        cp -r ../config-repo/files files
+        find files/etc/config -type d -exec chmod 0755 {} \;
+        find files/etc/config -type f -exec chmod 0644 {} \;
+
+        # ===== 设备作为普通客户端：LAN 口 DHCP 自动获取 IP，关闭本机 DHCP 服务 =====
+        mkdir -p files/etc/uci-defaults
+        cat > files/etc/uci-defaults/99-client-mode <<'EOF'
+        #!/bin/sh
+        # LAN 口改为 DHCP 客户端，像电脑一样从上游获取 IP
+        uci set network.lan.proto='dhcp'
+        uci delete network.lan.ipaddr 2>/dev/null || true
+        uci delete network.lan.netmask 2>/dev/null || true
+        uci delete network.lan.gateway 2>/dev/null || true
+        uci delete network.lan.dns 2>/dev/null || true
+        uci commit network
+
+        # 关闭本机 DHCP 服务，避免与上游 DHCP 冲突
+        uci set dhcp.lan.ignore='1' 2>/dev/null || true
+        uci commit dhcp
+
+        exit 0
+        EOF
+        sed -i 's/^        //' files/etc/uci-defaults/99-client-mode
+        chmod +x files/etc/uci-defaults/99-client-mode
+
+        # ===== 内嵌精简 .config（Tailscale，无 LuCI，禁无线，禁 dnsmasq）=====
+        cat > .config <<'EOF'
+        CONFIG_TARGET_ath79=y
+        CONFIG_TARGET_ath79_tiny=y
+        CONFIG_TARGET_ath79_tiny_DEVICE_tplink_tl-wr802n-v1=y
+
+        # Tailscale（无 LuCI，仅命令行）
+        CONFIG_PACKAGE_tailscale=y
+        CONFIG_PACKAGE_kmod-tun=y
+        CONFIG_PACKAGE_ca-certificates=y
+        CONFIG_PACKAGE_ca-bundle=y
+        CONFIG_PACKAGE_kmod-ipv6=y
+
+        # 显式禁用无线（纯有线客户端模式）
+        # CONFIG_PACKAGE_kmod-ath9k is not set
+        # CONFIG_PACKAGE_kmod-cfg80211 is not set
+        # CONFIG_PACKAGE_kmod-mac80211 is not set
+        # CONFIG_PACKAGE_kmod-ath is not set
+        # CONFIG_PACKAGE_hostapd is not set
+        # CONFIG_PACKAGE_wpa-supplicant is not set
+        # CONFIG_PACKAGE_iw is not set
+        # CONFIG_PACKAGE_wireless-regdb is not set
+
+        # 显式禁用 dnsmasq / odhcpd（客户端模式不需要，省内存）
+        # CONFIG_PACKAGE_dnsmasq is not set
+        # CONFIG_PACKAGE_dnsmasq-full is not set
+        # CONFIG_PACKAGE_odhcpd is not set
+        # CONFIG_PACKAGE_odhcpd-ipv6only is not set
+
+        # 显式禁用 LuCI 版 tailscale
+        # CONFIG_PACKAGE_luci-app-tailscale is not set
+
+        # 显式禁用 USB / 无关文件系统 / 调试
+        # CONFIG_PACKAGE_kmod-usb-core is not set
+        # CONFIG_PACKAGE_kmod-usb2 is not set
+        # CONFIG_PACKAGE_kmod-fs-ext4 is not set
+        # CONFIG_PACKAGE_kmod-fs-vfat is not set
+        # CONFIG_DEBUG is not set
+
+        # 精简优化
+        CONFIG_SMALL_FLASH=y
+        CONFIG_LOW_MEMORY_FOOTPRINT=y
+        CONFIG_STRIP_KERNEL_EXPORTS=y
+        CONFIG_USE_MIPS16=y
+        EOF
+        sed -i 's/^        //' .config
+
+        # 验证 tailscale 包在 feeds 中可用
+        ls package/feeds/packages/tailscale/Makefile || { echo "ERROR: tailscale not in feeds"; exit 1; }
+
+    - name: Build Firmware
+      run: |
+        set -euxo pipefail
+        cd openwrt
+        source ~/venv/bin/activate
+
+        make defconfig
+        sed -i 's/CONFIG_INITRAMFS_COMPRESSION_LZ4=y/# CONFIG_INITRAMFS_COMPRESSION_LZ4 is not set/' .config
+        sed -i 's/CONFIG_RD_LZ4=y/# CONFIG_RD_LZ4 is not set/' .config
+        sed -i 's/CONFIG_INITRAMFS_COMPRESSION_ZSTD=y/# CONFIG_INITRAMFS_COMPRESSION_ZSTD is not set/' .config
+        sed -i 's/CONFIG_RD_ZSTD=y/# CONFIG_RD_ZSTD is not set/' .config
+
+        # 确认 defconfig 后 tailscale 仍在
+        grep -q '^CONFIG_PACKAGE_tailscale=y' .config || { echo "ERROR: tailscale was dropped by defconfig"; exit 1; }
+
+        make V=s -j1
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: openwrt-firmware
+        path: openwrt/bin/targets/ath79/tiny/openwrt-ath79-*.bin
+
+    - name: Get release metadata
+      id: metadata
+      run: |
+        echo "DATE=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
+        echo "TIME=$(date +'%H%M')" >> $GITHUB_OUTPUT
+        echo "SHA_SHORT=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+        if [ "${{ github.event_name }}" = "push" ]; then
+          echo "COMMITS<<EOF" >> $GITHUB_OUTPUT
+          git log --pretty=format:'- %s (%h)' ${{ github.event.before }}..${{ github.sha }} >> $GITHUB_OUTPUT
+          echo "" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+        else
+          echo "COMMITS<<EOF" >> $GITHUB_OUTPUT
+          echo "- Manual workflow dispatch" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Collect firmware features
+      id: features
+      run: |
+        cd openwrt
+        echo "FEATURES<<EOF" >> $GITHUB_OUTPUT
+        echo "#### 固件功能清单" >> $GITHUB_OUTPUT
+        echo "" >> $GITHUB_OUTPUT
+
+        echo "**Tailscale 及依赖:**" >> $GITHUB_OUTPUT
+        grep -E '^CONFIG_PACKAGE_(tailscale|tailscaled|kmod-tun|libustream-openssl|ca-certificates|ca-bundle)=y$' .config \
+          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
+          | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
+        echo "" >> $GITHUB_OUTPUT
+
+        echo "**网络与防火墙:**" >> $GITHUB_OUTPUT
+        grep -E '^CONFIG_PACKAGE_(netifd|kmod-ipv4|kmod-ipv6|kmod-nf-conntrack|kmod-nf-flow|kmod-ipt-offload|kmod-nft-offload|nftables|firewall|ppp|wireguard|openvpn)=y$' .config \
+          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
+          | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
+        echo "" >> $GITHUB_OUTPUT
+
+        echo "**系统与硬件:**" >> $GITHUB_OUTPUT
+        grep -E '^CONFIG_PACKAGE_(base-files|busybox|dropbear|fstools|mtd|uci|kmod-gpio-button-hotplug|kmod-ledtrig-netdev)=y$' .config \
+          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u \
+          | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
+        echo "" >> $GITHUB_OUTPUT
+
+        echo "**无线（如启用）:**" >> $GITHUB_OUTPUT
+        WIRELESS=$(grep -E '^CONFIG_PACKAGE_(kmod-ath9k|kmod-cfg80211|kmod-mac80211|hostapd|wpa-supplicant|iw|wireless-regdb)=y$' .config \
+          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
+        if [ -n "$WIRELESS" ]; then
+          echo "$WIRELESS" | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
+        else
+          echo "- 无线功能已禁用" >> $GITHUB_OUTPUT
+        fi
+        echo "" >> $GITHUB_OUTPUT
+
+        echo "**DHCP/DNS 服务:**" >> $GITHUB_OUTPUT
+        DHCP=$(grep -E '^CONFIG_PACKAGE_(dnsmasq|dnsmasq-full|odhcpd|odhcpd-ipv6only)=y$' .config \
+          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
+        if [ -n "$DHCP" ]; then
+          echo "$DHCP" | while read pkg; do echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
+        else
+          echo "- 已禁用（客户端模式，由上游 DHCP 分配 IP）" >> $GITHUB_OUTPUT
+        fi
+        echo "" >> $GITHUB_OUTPUT
+
+        echo "**编译优化选项:**" >> $GITHUB_OUTPUT
+        grep -E '^CONFIG_(SMALL_FLASH|LOW_MEMORY_FOOTPRINT|STRIP_KERNEL_EXPORTS|USE_MIPS16)=y$' .config \
+          | sed 's/^CONFIG_//; s/=y$//' | sort -u \
+          | while read opt; do echo "- \`$opt\`" >> $GITHUB_OUTPUT; done
+        echo "" >> $GITHUB_OUTPUT
+
+        echo "**其他已启用包:**" >> $GITHUB_OUTPUT
+        grep -E '^CONFIG_PACKAGE_[a-zA-Z0-9._+-]+=y$' .config \
+          | sed 's/^CONFIG_PACKAGE_//; s/=y$//' \
+          | grep -vE '^(tailscale|tailscaled|kmod-tun|libustream-openssl|ca-certificates|ca-bundle|netifd|kmod-ipv4|kmod-ipv6|kmod-nf-conntrack|kmod-nf-flow|kmod-ipt-offload|kmod-nft-offload|nftables|firewall|dnsmasq|dnsmasq-full|odhcpd|odhcpd-ipv6only|ppp|wireguard|openvpn|base-files|busybox|dropbear|fstools|mtd|uci|kmod-gpio-button-hotplug|kmod-ledtrig-netdev|kmod-ath9k|kmod-cfg80211|kmod-mac80211|hostapd|wpa-supplicant|iw|wireless-regdb)' \
+          | sort -u \
+          | while read pkg; do [ -n "$pkg" ] && echo "- \`$pkg\`" >> $GITHUB_OUTPUT; done
+        echo "EOF" >> $GITHUB_OUTPUT
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v1
+      if: github.ref == 'refs/heads/main' && success()
+      with:
+        tag_name: release-${{ steps.metadata.outputs.DATE }}-${{ steps.metadata.outputs.TIME }}
+        name: WR802N-v1 (${{ steps.metadata.outputs.DATE }})
+        body: |
+          ### 构建信息
+          - **提交哈希**: [${{ steps.metadata.outputs.SHA_SHORT }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
+          - **构建时间**: ${{ steps.metadata.outputs.DATE }} ${{ steps.metadata.outputs.TIME }}
+          - **目标设备**: TP-Link TL-WR802N v1 (ath79/tiny)
+          - **OpenWrt 版本**: ${{ steps.openwrt-release.outputs.tag }}
+          - **硬件配置**: 16MB Flash / 64MB RAM（硬改）
+          - **无线状态**: 已禁用（纯有线客户端模式）
+          - **网络模式**: LAN 口 DHCP 客户端，由上游 DHCP 分配 IP
+          - **DHCP/DNS 服务**: 已禁用（dnsmasq/odhcpd 不编译）
+
+          ### 更新内容
+          ${{ steps.metadata.outputs.COMMITS }}
+
+          ${{ steps.features.outputs.FEATURES }}
+
+          ### 固件文件
+          - `openwrt-ath79-tiny-tplink_tl-wr802n-v1-squashfs-factory.bin` — 从原厂固件刷入
+          - `openwrt-ath79-tiny-tplink_tl-wr802n-v1-squashfs-sysupgrade.bin` — 从 OpenWrt 升级
+
+          ### 使用说明
+          - 插上网线后设备自动从上游 DHCP 获取 IP（像电脑一样）
+          - SSH：`ssh root@<设备IP>`，Dropbear 默认启用
+          - Tailscale：`tailscale up` 加入 tailnet，`tailscale status` 查看状态
+        files: |
+          openwrt/bin/targets/ath79/tiny/openwrt-ath79-*.bin
+        draft: false
+        prerelease: false
