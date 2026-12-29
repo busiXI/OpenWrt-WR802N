@@ -1,4 +1,4 @@
-name: WR802N-v1 Build
+name: WR802N-v1 Build CLI
 
 on:
   push:
@@ -13,7 +13,6 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: write
-      releases: write
 
     steps:
     - name: Checkout repo
